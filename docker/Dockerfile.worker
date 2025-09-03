@@ -32,4 +32,5 @@ RUN adduser --disabled-password --gecos '' appuser \
 USER appuser
 
 # Run Celery worker
-CMD ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=4"]
+# La concurrencia se configura con CELERY_CONCURRENCY env var
+CMD ["sh", "-c", "celery -A app.workers.celery_app worker --loglevel=info --concurrency=${CELERY_CONCURRENCY:-4} --queues=${CELERY_QUEUES:-default}"]

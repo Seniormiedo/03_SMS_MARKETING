@@ -17,11 +17,15 @@ services:
     ports:
       - "15432:5432"
     command: >
-      postgres 
+      postgres
       -c config_file=/etc/postgresql/postgresql.conf
       -c shared_preload_libraries='pg_stat_statements'
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sms_user} -d ${POSTGRES_DB:-sms_marketing}"]
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-sms_user} -d ${POSTGRES_DB:-sms_marketing}",
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -72,17 +76,18 @@ services:
       retries: 3
     restart: unless-stopped
 
-  # Celery Worker for SMS Processing
+  # Celery Worker for SMS Processing (Main validation)
   worker:
     build:
       context: .
       dockerfile: docker/Dockerfile.worker
-    container_name: sms_worker
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-sms_user}:${POSTGRES_PASSWORD:-sms_password}@postgres:5432/${POSTGRES_DB:-sms_marketing}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - CELERY_QUEUES=validation,default
+      - CELERY_CONCURRENCY=8 # Aumentado de 4 a 8
     volumes:
       - ./app:/app/app
       - ./logs:/app/logs
@@ -94,6 +99,34 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      replicas: 2 # 2 instancias = 16 workers totales
+
+  # Celery Retry Worker for Technical Error Handling
+  retry-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-sms_user}:${POSTGRES_PASSWORD:-sms_password}@postgres:5432/${POSTGRES_DB:-sms_marketing}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - CELERY_QUEUES=retry_validation
+      - CELERY_CONCURRENCY=4 # Aumentado de 2 a 4
+    volumes:
+      - ./app:/app/app
+      - ./logs:/app/logs
+      - ./requirements.txt:/app/requirements.txt
+      - ./.env:/app/.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      replicas: 2 # 2 instancias = 8 retry workers totales
 
   # Celery Flower for Monitoring
   flower:
@@ -104,11 +137,13 @@ services:
     environment:
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
-    command: celery -A app.workers.celery_app flower --port=5555
+      - PYTHONPATH=/app
+    command: sh -c "cd /app && PYTHONPATH=/app celery -A app.workers.celery_app:celery_app flower --port=5555 --broker=redis://redis:6379/0"
     ports:
       - "5555:5555"
     depends_on:
       - redis
+      - worker
     restart: unless-stopped
 
   # Telegram Bot Service
@@ -142,6 +177,74 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+
+  # Frontend WebDashboard
+  frontend:
+    build:
+      context: ./WebDashboard
+      dockerfile: Dockerfile
+    container_name: sms_frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - VITE_API_BASE_URL=/api/v1
+      - VITE_WS_BASE_URL=ws://localhost:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - default
+    labels:
+      - "com.sms-marketing.service=frontend"
+      - "com.sms-marketing.version=1.0.0"
+
+  # Instagram Validator API
+  instagram-validator:
+    build:
+      context: ./Validators/00_API_InstagramValidatorFAST
+      dockerfile: Dockerfile
+    container_name: sms_instagram_validator
+    ports:
+      - "8004:8002" # Puerto externo 8004, interno 8002
+    environment:
+      - API_HOST=0.0.0.0
+      - API_PORT=8002
+      - API_WORKERS=2
+      - LOG_LEVEL=info
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_DB=2 # Base de datos diferente para evitar conflictos
+      - MAX_CONCURRENT=20
+      - BATCH_SIZE=25
+      - RATE_LIMIT=5
+      - CACHE_TTL=3600
+      - API_KEY=Nexgen2025apikey
+      - CORS_ORIGINS=http://localhost:3000,http://localhost:3001,http://localhost:8000
+      - DEBUG=true
+      - ENABLE_METRICS=true
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./Validators/00_API_InstagramValidatorFAST/config:/app/config:ro
+      - ./Validators/00_API_InstagramValidatorFAST/data:/app/data:ro
+      - ./Validators/00_API_InstagramValidatorFAST/results:/app/results
+      - ./Validators/00_API_InstagramValidatorFAST/logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
 
   # Nginx Reverse Proxy (Optional for production)
   nginx:
